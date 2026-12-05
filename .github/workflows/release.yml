@@ -34,24 +34,12 @@ jobs:
             runner: ubuntu-24.04-arm
             image: almalinux:9 # glibc 2.34: RHEL 9 and later
             glibc_max: "2.34"
-          # musl builds run in Alpine, where musl is the system C library: Rust, the C compiler and the C library
-          # all agree, with no cross toolchain. The binaries are static.
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-latest
-            image: alpine:3
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-            image: alpine:3
     steps:
       # git first, so the checkout is a real clone and the build can read the commit.
-      - name: Install build tools (AlmaLinux)
-        if: startsWith(matrix.image, 'almalinux')
+      - name: Install build tools
         run: |
           dnf install -y gcc make git tar gzip binutils
           command -v curl >/dev/null || dnf install -y curl
-      - name: Install build tools (Alpine)
-        if: startsWith(matrix.image, 'alpine')
-        run: apk add --no-cache build-base git curl tar gzip binutils bash
 
       - uses: actions/checkout@v4
 
@@ -81,6 +69,33 @@ jobs:
       - name: Package
         run: sh .github/scripts/package.sh ${{ matrix.target }} target/${{ matrix.target }}/release dist
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # musl builds run in Alpine, where musl is the system C library: Rust, the C compiler and the C library all agree,
+  # with no cross toolchain, and the binaries are static. The job runs on the runner and builds with `docker run`,
+  # because GitHub's JavaScript actions cannot run inside an Alpine container on arm64 runners.
+  linux-musl:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, check and package in Alpine
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e RUST_TOOLCHAIN -e BINS -e GITHUB_SHA -e GITHUB_REF_TYPE -e GITHUB_REF_NAME \
+            -e CI_EXAMPLE_COMMIT="$GITHUB_SHA" \
+            alpine:3 sh .github/scripts/build-in-alpine.sh ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: build-${{ matrix.target }}
@@ -123,7 +138,7 @@ jobs:
   # claim, the musl ones in busybox, which has no C library to lend them.
   verify:
     name: verify ${{ matrix.target }} in ${{ matrix.image }}
-    needs: linux
+    needs: [linux, linux-musl]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -149,7 +164,7 @@ jobs:
           done
 
   release:
-    needs: [linux, macos, verify]
+    needs: [linux, linux-musl, macos, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write

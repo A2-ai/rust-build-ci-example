@@ -14,8 +14,8 @@ workspace, each with the commit in `--version`.
 | --- | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | AlmaLinux 8 | glibc 2.28 (RHEL 8 and later) |
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | AlmaLinux 9 | glibc 2.34 (RHEL 9 and later) |
-| `x86_64-unknown-linux-musl` | `ubuntu-latest` | Alpine | nothing: static |
-| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | Alpine | nothing: static |
+| `x86_64-unknown-linux-musl` | `ubuntu-latest` | Alpine, through `docker run` | nothing: static |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | Alpine, through `docker run` | nothing: static |
 | `aarch64-apple-darwin` | `macos-latest` | the runner | macOS 11 |
 
 Choices behind the table:
@@ -26,7 +26,10 @@ Choices behind the table:
 - **Everything is built natively, never cross-compiled.** The arm64 targets build on GitHub's arm64 runners. That
   needs no cross linker or cross C compiler, and the binary can be run where it was built.
 - **musl builds use Alpine**, where musl is the system C library. Rust, the C compiler and the C library all agree, so
-  the C in ring and blake3 builds with musl's own compiler, not with a glibc compiler pointed at musl.
+  the C in ring and blake3 builds with musl's own compiler, not with a glibc compiler pointed at musl. The job runs
+  on the runner and only the build runs in Alpine
+  ([`build-in-alpine.sh`](.github/scripts/build-in-alpine.sh)), because GitHub's JavaScript actions, such as
+  checkout, cannot run inside an Alpine container on arm64 runners.
 - **One pinned toolchain** (`RUST_TOOLCHAIN` in the workflow) for every target. Move it on purpose.
 - **One archive per binary per target**, `NAME-vVERSION-TARGET.tar.gz` holding just the binary, plus `SHA256SUMS`.
   A consumer can fetch one program for one platform and pin its checksum.
