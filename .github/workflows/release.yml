@@ -1,7 +1,7 @@
 name: Release
 
-# A tag vX.Y.Z builds, checks and publishes. A manual run does everything except publishing, so the setup can be tried
-# without making a release; its packages are kept as the run's `dist` artifact.
+# Pushing a tag vX.Y.Z builds, checks and publishes. A manual run (workflow_dispatch) does everything except publishing,
+# on whatever branch or tag it is started from, and keeps the archives as the run's `dist` artifact.
 on:
   push:
     tags: ["v*.*.*"]
@@ -11,13 +11,52 @@ permissions:
   contents: read
 
 env:
-  # One toolchain for every target, so a release is reproducible. Move it on purpose.
+  # One toolchain for every target, so a release does not move with `stable`. Move it on purpose.
   RUST_TOOLCHAIN: "1.99.1"
+  # The binaries and targets a release must contain. The release job stops unless it receives exactly one archive per
+  # binary per target, so keep TARGETS in step with the build matrices below.
   BINS: ci-example ci-example-server
+  TARGETS: >-
+    x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+    aarch64-apple-darwin x86_64-pc-windows-msvc
+  # The package whose version names the release.
+  VERSION_PACKAGE: ci-example
 
 jobs:
+  # Reads the version, and on a tag checks the tag names it, before anything is built.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -er --arg p "$VERSION_PACKAGE" '.packages[] | select(.name == $p) | .version')
+          echo "version $version, commit $GITHUB_SHA"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but $VERSION_PACKAGE is $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(echo "$GITHUB_SHA" | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
+  # The test suite, with the release toolchain, on the commit being released.
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          cargo test --locked
+
   linux:
     name: ${{ matrix.target }}
+    needs: plan
     runs-on: ${{ matrix.runner }}
     container:
       image: ${{ matrix.image }}
@@ -34,6 +73,8 @@ jobs:
             runner: ubuntu-24.04-arm
             image: almalinux:9 # glibc 2.34: RHEL 9 and later
             glibc_max: "2.34"
+    env:
+      EXPECT_COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
       # git first, so the checkout is a real clone and the build can read the commit.
       - name: Install build tools
@@ -41,7 +82,7 @@ jobs:
           dnf install -y gcc make git tar gzip binutils
           command -v curl >/dev/null || dnf install -y curl
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
         run: |
@@ -60,16 +101,14 @@ jobs:
           CI_EXAMPLE_COMMIT: ${{ github.sha }}
 
       - name: Check
-        run: |
-          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
-          sh .github/scripts/check-binaries.sh ${{ matrix.target }} target/${{ matrix.target }}/release
+        run: sh .github/scripts/check-binaries.sh ${{ matrix.target }} target/${{ matrix.target }}/release
         env:
           GLIBC_MAX: ${{ matrix.glibc_max }}
 
       - name: Package
         run: sh .github/scripts/package.sh ${{ matrix.target }} target/${{ matrix.target }}/release dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.target }}
           path: dist/
@@ -77,10 +116,11 @@ jobs:
           retention-days: 7
 
   # musl builds run in Alpine, where musl is the system C library: Rust, the C compiler and the C library all agree,
-  # with no cross toolchain, and the binaries are static. The job runs on the runner and builds with `docker run`,
-  # because GitHub's JavaScript actions cannot run inside an Alpine container on arm64 runners.
+  # with no cross toolchain, and the binaries are static. The job runs on the runner and builds with `docker run`:
+  # with an Alpine container job on the arm64 runner, actions/checkout failed to start (run 47568545740).
   linux-musl:
     name: ${{ matrix.target }}
+    needs: plan
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -88,15 +128,17 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    env:
+      EXPECT_COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build, check and package in Alpine
         run: |
           docker run --rm -v "$PWD:/src" -w /src \
-            -e RUST_TOOLCHAIN -e BINS -e GITHUB_SHA -e GITHUB_REF_TYPE -e GITHUB_REF_NAME \
+            -e RUST_TOOLCHAIN -e BINS -e EXPECT_COMMIT -e GITHUB_REF_TYPE -e GITHUB_REF_NAME \
             -e CI_EXAMPLE_COMMIT="$GITHUB_SHA" \
             alpine:3 sh .github/scripts/build-in-alpine.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-${{ matrix.target }}
           path: dist/
@@ -105,29 +147,31 @@ jobs:
 
   macos:
     name: aarch64-apple-darwin
+    needs: plan
     runs-on: macos-latest
     env:
       TARGET: aarch64-apple-darwin
       # Rust's default for this target, stated so the C code built by cc gets the same one.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       MACOS_MIN: "11.0"
+      EXPECT_COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           rustup default "$RUST_TOOLCHAIN"
       - name: Build
         run: |
+          sw_vers
+          xcrun --show-sdk-version
           rustc -vV
           cargo build --release --locked --target "$TARGET" --bins
       - name: Check
-        run: |
-          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
-          sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
+        run: sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
       - name: Package
         run: sh .github/scripts/package.sh "$TARGET" "target/$TARGET/release" dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-aarch64-apple-darwin
           path: dist/
@@ -136,6 +180,7 @@ jobs:
 
   windows:
     name: x86_64-pc-windows-msvc
+    needs: plan
     runs-on: windows-latest
     defaults:
       run:
@@ -144,8 +189,9 @@ jobs:
       TARGET: x86_64-pc-windows-msvc
       # Link the C runtime in, so the binary runs without the Visual C++ redistributable installed.
       RUSTFLAGS: -C target-feature=+crt-static
+      EXPECT_COMMIT: ${{ needs.plan.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
@@ -162,23 +208,22 @@ jobs:
           rustc -vV
           cargo build --release --locked --target "$TARGET" --bins
       - name: Check
-        run: |
-          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
-          sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
+        run: sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
       - name: Package
         run: sh .github/scripts/package.sh "$TARGET" "target/$TARGET/release" dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-x86_64-pc-windows-msvc
           path: dist/
           if-no-files-found: error
           retention-days: 7
 
-  # Runs each Linux package, as downloaded, in a clean image with no build tools: the gnu ones in the oldest OS they
-  # claim, the musl ones in busybox, which has no C library to lend them.
+  # Runs each Linux archive, as the build uploaded it, in a clean image with no build tools: the gnu ones in the
+  # oldest OS they claim, the musl ones in busybox, which has no C library to lend them. This is the OS's userspace on
+  # the runner's kernel and CPU, not a full install of that OS.
   verify:
     name: verify ${{ matrix.target }} in ${{ matrix.image }}
-    needs: [linux, linux-musl]
+    needs: [plan, linux, linux-musl]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -189,57 +234,74 @@ jobs:
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, image: "busybox:latest" }
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, image: "busybox:latest" }
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: build-${{ matrix.target }}
           path: dist
       - name: Run in ${{ matrix.image }}
-        run: |
-          mkdir unpacked
-          for archive in dist/*.tar.gz; do tar -xzf "$archive" -C unpacked; done
-          ls -l unpacked
-          for name in $BINS; do
-            docker run --rm -v "$PWD/unpacked:/w:ro" "${{ matrix.image }}" "/w/$name" --version
-            docker run --rm -v "$PWD/unpacked:/w:ro" "${{ matrix.image }}" "/w/$name" self-test
-          done
+        run: >-
+          sh .github/scripts/verify-archives.sh ${{ matrix.target }} "${{ matrix.image }}" dist
+          "${{ needs.plan.outputs.version }}" "${{ needs.plan.outputs.commit }}"
 
   release:
-    needs: [linux, linux-musl, macos, windows, verify]
+    needs: [plan, test, linux, linux-musl, macos, windows, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: build-*
           path: dist
           merge-multiple: true
-      - name: Checksums
+      - name: Check the archives are exactly the expected ones, and write checksums
         run: |
+          sh .github/scripts/expected-assets.sh "${{ needs.plan.outputs.version }}" > expected.txt
+          (cd dist && ls -A) | sort > received.txt
+          if ! diff -u expected.txt received.txt; then
+            echo "::error::the archives received are not the expected set (- expected, + received)"
+            exit 1
+          fi
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS
-          cat SHA256SUMS
+          xargs sha256sum < ../expected.txt > checksums.txt
+          cat checksums.txt
+
       - name: Attest build provenance
-        if: github.ref_type == 'tag'
-        uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/*.tar.gz
-            dist/*.zip
+          subject-checksums: dist/checksums.txt
+
       - name: Publish
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # The tag must still name the commit that was built.
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG now names $tagged, but $GITHUB_SHA was built"
+            exit 1
+          fi
+          # A pre-release has a `-` in its version, before any `+build` part.
           prerelease=""
-          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes $prerelease
-      - name: Keep the packages of a manual run
-        if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+          version=${TAG#v}
+          case "${version%%+*}" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" \
+            --generate-notes $prerelease
+
+      - name: Keep the archives of a manual run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/

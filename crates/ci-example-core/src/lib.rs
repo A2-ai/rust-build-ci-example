@@ -1,7 +1,9 @@
 //! The shared library of both binaries.
 //!
-//! `self_test` runs every native dependency with known answers. Release builds run it on the machine they target, so a
-//! binary that links but computes wrongly (a bad assembly path, a missing CPU feature) fails before it is published.
+//! `self_test` runs every native dependency against answers that come from outside it: published test vectors, and
+//! files packed by other tools. Release builds run it on the machine they target, so a binary that links but computes
+//! wrongly fails before it is published. It is a smoke test of the build, not a test of the libraries: it runs on one
+//! CPU, so it reaches only the assembly paths that CPU selects, and it uses no network.
 
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -14,7 +16,7 @@ pub struct Check {
 
 type CheckFn = fn() -> Result<(), String>;
 
-/// Runs every check, in order, each on its own thread.
+/// Runs every check, in order.
 pub fn self_test() -> Vec<Check> {
     let checks: [(&'static str, CheckFn); 6] = [
         ("ring sha256", ring_sha256),
@@ -26,6 +28,7 @@ pub fn self_test() -> Vec<Check> {
     ];
     checks
         .into_iter()
+        // Each check runs on a thread of its own so that a panic is reported as that check failing.
         .map(|(name, check)| Check {
             name,
             result: std::thread::spawn(check)
@@ -57,10 +60,29 @@ fn ring_sha256() -> Result<(), String> {
     )
 }
 
-/// AES-256-GCM seal then open: this goes through ring's assembly on x86_64 and aarch64.
+/// AES-256-GCM against a published answer, then a seal and open, then a tampered message that must be refused. This
+/// goes through ring's assembly on x86_64 and aarch64.
 fn ring_aes_gcm() -> Result<(), String> {
     use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[7; 32]).map_err(|e| e.to_string())?);
+    let err = |e: ring::error::Unspecified| e.to_string();
+
+    // Test case 14 of the GCM specification (McGrew and Viega): a zero key, a zero nonce, 16 zero bytes.
+    let zero_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[0; 32]).map_err(err)?);
+    let mut block = vec![0u8; 16];
+    zero_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key([0; 12]),
+            Aad::empty(),
+            &mut block,
+        )
+        .map_err(err)?;
+    expect(
+        "AES-256-GCM test case 14, ciphertext then tag",
+        hex(&block),
+        "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919",
+    )?;
+
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[7; 32]).map_err(err)?);
     let message = b"the quick brown fox".to_vec();
     let mut sealed = message.clone();
     key.seal_in_place_append_tag(
@@ -68,25 +90,34 @@ fn ring_aes_gcm() -> Result<(), String> {
         Aad::empty(),
         &mut sealed,
     )
-    .map_err(|e| e.to_string())?;
-    if sealed[..message.len()] == message[..] {
-        return Err("sealing left the text unchanged".to_string());
-    }
+    .map_err(err)?;
+    let mut tampered = sealed.clone();
+    tampered[0] ^= 1;
     let opened = key
         .open_in_place(
             Nonce::assume_unique_for_key([1; 12]),
             Aad::empty(),
             &mut sealed,
         )
-        .map_err(|e| e.to_string())?;
-    if opened == &message[..] {
-        Ok(())
-    } else {
-        Err("opening did not give the text back".to_string())
+        .map_err(err)?;
+    if opened != &message[..] {
+        return Err("opening did not give the text back".to_string());
     }
+    if key
+        .open_in_place(
+            Nonce::assume_unique_for_key([1; 12]),
+            Aad::empty(),
+            &mut tampered,
+        )
+        .is_ok()
+    {
+        return Err("a tampered message was accepted".to_string());
+    }
+    Ok(())
 }
 
-/// BLAKE3 of "abc", from the reference implementation. The input is long enough to reach the SIMD paths too.
+/// BLAKE3 of "abc", from the reference implementation. The 1 MiB input reaches the SIMD paths, but is only checked
+/// against the same library hashing it in chunks.
 fn blake3_known_answer() -> Result<(), String> {
     expect(
         "blake3(abc)",
@@ -105,7 +136,8 @@ fn blake3_known_answer() -> Result<(), String> {
     )
 }
 
-/// A TLS client configuration with the ring provider and the bundled roots. No network.
+/// A TLS client configuration with the ring provider and the bundled roots. This builds the configuration only: no
+/// handshake and no certificate check, since the release checks run without network.
 fn rustls_config() -> Result<(), String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -124,8 +156,28 @@ fn rustls_config() -> Result<(), String> {
     Ok(())
 }
 
+/// The text in `fixtures/`, packed there by the system `gzip` and Info-ZIP `zip`: encoders other than the ones under
+/// test, so a decoder fault cannot hide behind a matching encoder fault.
+fn fixture_text() -> String {
+    (0..300)
+        .map(|i| format!("line {i}, written by an encoder other than the one under test\n"))
+        .collect()
+}
+const FIXTURE_SHA256: &str = "744749d2287fb9571a33efa12867d49fd401bfe71c9fe1f4aeb9281776f05a56";
+
+fn check_fixture(what: &str, text: &str) -> Result<(), String> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    expect(what, hex(digest.as_ref()), FIXTURE_SHA256)
+}
+
 fn deflate_round_trip() -> Result<(), String> {
-    let text = "a line that repeats\n".repeat(1000);
+    let mut unpacked = String::new();
+    flate2::read::GzDecoder::new(&include_bytes!("../fixtures/fixture.txt.gz")[..])
+        .read_to_string(&mut unpacked)
+        .map_err(|e| e.to_string())?;
+    check_fixture("gzip fixture, unpacked", &unpacked)?;
+
+    let text = fixture_text();
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder
         .write_all(text.as_bytes())
@@ -138,32 +190,39 @@ fn deflate_round_trip() -> Result<(), String> {
     flate2::read::GzDecoder::new(&packed[..])
         .read_to_string(&mut unpacked)
         .map_err(|e| e.to_string())?;
-    if unpacked == text {
-        Ok(())
-    } else {
-        Err("gzip round trip changed the text".to_string())
-    }
+    check_fixture("gzip round trip", &unpacked)
 }
 
 fn zip_round_trip() -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(&include_bytes!("../fixtures/fixture.zip")[..]))
+            .map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    archive
+        .by_name("fixture.txt")
+        .map_err(|e| e.to_string())?
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    check_fixture("zip fixture, unpacked", &text)?;
+
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     writer
-        .start_file("hello.txt", options)
+        .start_file("fixture.txt", options)
         .map_err(|e| e.to_string())?;
     writer
-        .write_all(b"hello from a zip")
+        .write_all(fixture_text().as_bytes())
         .map_err(|e| e.to_string())?;
     let bytes = writer.finish().map_err(|e| e.to_string())?.into_inner();
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut text = String::new();
     archive
-        .by_name("hello.txt")
+        .by_name("fixture.txt")
         .map_err(|e| e.to_string())?
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
-    expect("zip entry", text, "hello from a zip")
+    check_fixture("zip round trip", &text)
 }
 
 /// The shared command line of both binaries: `--version`, `self-test`, and nothing else.

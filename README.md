@@ -29,37 +29,54 @@ Choices behind the table:
 - **musl builds use Alpine**, where musl is the system C library. Rust, the C compiler and the C library all agree, so
   the C in ring and blake3 builds with musl's own compiler, not with a glibc compiler pointed at musl. The job runs
   on the runner and only the build runs in Alpine
-  ([`build-in-alpine.sh`](.github/scripts/build-in-alpine.sh)), because GitHub's JavaScript actions, such as
-  checkout, cannot run inside an Alpine container on arm64 runners.
+  ([`build-in-alpine.sh`](.github/scripts/build-in-alpine.sh)): with an Alpine container job on the arm64 runner,
+  `actions/checkout` failed to start
+  ([run 47568545740](https://github.com/A2-ai/rust-build-ci-example/actions/runs/47568545740)).
 - **Windows links the C runtime in** (`+crt-static`), so a binary runs without the Visual C++ redistributable.
 - **One pinned toolchain** (`RUST_TOOLCHAIN` in the workflow) for every target. Move it on purpose.
+- **Actions are pinned to commit hashes**, and Dependabot moves them. Container images (`almalinux:8`, `alpine:3`,
+  ...) are not pinned, so they get security updates; the verify job logs the digest it ran. The builds are locked
+  (`--locked`, one toolchain) but not byte-for-byte reproducible: runner images, OS packages and archive timestamps
+  still vary.
 - **One archive per binary per target**, `NAME-vVERSION-TARGET.tar.gz` (a `.zip` on Windows) holding just the
-  binary, plus `SHA256SUMS`.
-  A consumer can fetch one program for one platform and pin its checksum.
+  binary, plus `checksums.txt`. A consumer can fetch one program for one platform and pin its checksum.
 
 ## Checks before publishing
 
-[`release.yml`](.github/workflows/release.yml) builds every target, then:
+[`release.yml`](.github/workflows/release.yml) runs, in order:
 
-1. On the build machine, [`check-binaries.sh`](.github/scripts/check-binaries.sh) runs each binary:
-   - `--version` names the binary, and gives the commit being built and, on a tag, the tag's version;
-   - `self-test` runs each native dependency against known answers (SHA-256, AES-GCM, BLAKE3, a TLS client
-     configuration, gzip and zip round trips), so a binary that links but computes wrongly fails here;
-   - linkage: a gnu binary needs no glibc newer than its floor; a musl binary has no interpreter and no shared
-     libraries; a macOS binary links only system libraries and says macOS 11; a Windows binary needs no C runtime
-     DLL.
-2. Each Linux archive, as downloaded, is unpacked and run in a clean image with no build tools: the gnu ones in the OS
-   of their floor, the musl ones in `busybox`, which has no C library to lend them.
-3. Only then, on a tag `vX.Y.Z`, the release is made, with `SHA256SUMS` and signed build provenance. A tag with a `-`
-   (`v1.2.0-rc.1`) is a pre-release.
+1. **Plan**: reads the version, and on a tag stops unless the tag is `v` + that version.
+2. **Test**: `cargo test --locked` with the release toolchain, on the commit being released.
+3. **Build and check**, per target, on the build machine. [`check-binaries.sh`](.github/scripts/check-binaries.sh)
+   runs each binary and reads its headers:
+   - `--version` is exactly `NAME VERSION (COMMIT)`, with the commit being built;
+   - `self-test` checks each native dependency against answers from outside it: published SHA-256, AES-256-GCM and
+     BLAKE3 vectors, a tampered message that must be refused, and gzip and zip files packed by the system's own tools.
+     It runs on one CPU and without network, so it reaches only that CPU's assembly paths, and the TLS check builds a
+     client configuration but makes no connection;
+   - architecture, and linkage: a gnu binary needs no glibc newer than its floor and no library outside glibc; a musl
+     binary has no interpreter and no shared libraries; a macOS binary links only system libraries and declares
+     macOS 11; a Windows binary imports only Windows system DLLs, so no C runtime DLL.
 
-A manual run (Actions, Release, "Run workflow") does all of it except publishing, and keeps the archives as the run's
-`dist` artifact. Use that to try a change.
+   Every inspection fails closed: if `objdump`, `readelf`, `otool` or `dumpbin` fails or prints nothing usable, the
+   check fails. These read what the binary declares; they do not prove it runs on the oldest system it declares.
+   [`package.sh`](.github/scripts/package.sh) then lists each archive back and requires exactly its one binary.
+4. **Verify**: each Linux archive, as the build uploaded it, is unpacked on its own and run in a clean image with no
+   build tools: the gnu ones in the OS of their floor, the musl ones in `busybox`, which has no C library to lend
+   them. That is the OS's userspace on the runner's kernel and CPU, not a full install of it.
+5. **Release**: stops unless it received exactly one archive per binary per target, then writes `checksums.txt`. Only
+   on a pushed tag `vX.Y.Z`, it attests provenance for every archive, checks the tag still names the commit that was
+   built, and publishes. A version with a `-` (`v1.2.0-rc.1`) is a pre-release.
 
-Check a downloaded archive's provenance with:
+A manual run (Actions, Release, "Run workflow") does steps 1 to 5 except attesting and publishing, and keeps the
+archives as the run's `dist` artifact. Use that to try a change.
+
+Check a downloaded archive came from this repository's release workflow:
 
 ```sh
-gh attestation verify --owner A2-ai ci-example-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+gh attestation verify ci-example-v0.3.0-x86_64-unknown-linux-gnu.tar.gz \
+  --repo A2-ai/rust-build-ci-example \
+  --signer-workflow A2-ai/rust-build-ci-example/.github/workflows/release.yml
 ```
 
 ## Running it
@@ -72,5 +89,6 @@ cargo run --bin ci-example -- self-test
 ## Not covered yet
 
 - Windows on arm64, and a clean-machine run of the Windows binary.
+- A run on a real oldest system (RHEL 8 or 9 kernel, macOS 11): the checks above test declarations and userspace.
 - Intel macOS (`x86_64-apple-darwin`).
 - aws-lc-rs, the TLS provider rustls now recommends over ring, which needs cmake to build.

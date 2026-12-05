@@ -19,5 +19,5 @@ rustup target add "$target"
 rustc -vV
 cargo build --release --locked --target "$target" --bins
 
-EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7) sh .github/scripts/check-binaries.sh "$target" "target/$target/release"
+sh .github/scripts/check-binaries.sh "$target" "target/$target/release"
 sh .github/scripts/package.sh "$target" "target/$target/release" dist
