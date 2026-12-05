@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/A2-ai/rust-build-ci-example"
+
+[workspace.dependencies]
+ci-example-core = { path = "crates/ci-example-core" }
+
+[profile.release]
+strip = "symbols"

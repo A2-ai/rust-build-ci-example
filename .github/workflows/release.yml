@@ -1,0 +1,189 @@
+name: Release
+
+# A tag vX.Y.Z builds, checks and publishes. A manual run does everything except publishing, so the setup can be tried
+# without making a release; its packages are kept as the run's `dist` artifact.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # One toolchain for every target, so a release is reproducible. Move it on purpose.
+  RUST_TOOLCHAIN: "1.99.1"
+  BINS: ci-example ci-example-server
+
+jobs:
+  linux:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc builds run in the oldest OS they support, so they link against its glibc.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            image: almalinux:8 # glibc 2.28: RHEL 8 and later
+            glibc_max: "2.28"
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            image: almalinux:9 # glibc 2.34: RHEL 9 and later
+            glibc_max: "2.34"
+          # musl builds run in Alpine, where musl is the system C library: Rust, the C compiler and the C library
+          # all agree, with no cross toolchain. The binaries are static.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            image: alpine:3
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            image: alpine:3
+    steps:
+      # git first, so the checkout is a real clone and the build can read the commit.
+      - name: Install build tools (AlmaLinux)
+        if: startsWith(matrix.image, 'almalinux')
+        run: |
+          dnf install -y gcc make git tar gzip binutils
+          command -v curl >/dev/null || dnf install -y curl
+      - name: Install build tools (Alpine)
+        if: startsWith(matrix.image, 'alpine')
+        run: apk add --no-cache build-base git curl tar gzip binutils bash
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          # The workspace belongs to the runner's user, not the container's root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          rustup target add ${{ matrix.target }}
+          rustc -vV
+          cargo build --release --locked --target ${{ matrix.target }} --bins
+        env:
+          CI_EXAMPLE_COMMIT: ${{ github.sha }}
+
+      - name: Check
+        run: |
+          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
+          sh .github/scripts/check-binaries.sh ${{ matrix.target }} target/${{ matrix.target }}/release
+        env:
+          GLIBC_MAX: ${{ matrix.glibc_max }}
+
+      - name: Package
+        run: sh .github/scripts/package.sh ${{ matrix.target }} target/${{ matrix.target }}/release dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: aarch64-apple-darwin
+    runs-on: macos-latest
+    env:
+      TARGET: aarch64-apple-darwin
+      # Rust's default for this target, stated so the C code built by cc gets the same one.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      MACOS_MIN: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build
+        run: |
+          rustc -vV
+          cargo build --release --locked --target "$TARGET" --bins
+      - name: Check
+        run: |
+          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
+          sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
+      - name: Package
+        run: sh .github/scripts/package.sh "$TARGET" "target/$TARGET/release" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-aarch64-apple-darwin
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs each Linux package, as downloaded, in a clean image with no build tools: the gnu ones in the oldest OS they
+  # claim, the musl ones in busybox, which has no C library to lend them.
+  verify:
+    name: verify ${{ matrix.target }} in ${{ matrix.image }}
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-latest, image: "almalinux:8" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, image: "almalinux:9" }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-latest, image: "busybox:latest" }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, image: "busybox:latest" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: dist
+      - name: Run in ${{ matrix.image }}
+        run: |
+          mkdir unpacked
+          for archive in dist/*.tar.gz; do tar -xzf "$archive" -C unpacked; done
+          ls -l unpacked
+          for name in $BINS; do
+            docker run --rm -v "$PWD/unpacked:/w:ro" "${{ matrix.image }}" "/w/$name" --version
+            docker run --rm -v "$PWD/unpacked:/w:ro" "${{ matrix.image }}" "/w/$name" self-test
+          done
+
+  release:
+    needs: [linux, macos, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes $prerelease
+      - name: Keep the packages of a manual run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
