@@ -134,6 +134,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows:
+    name: x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # Link the C runtime in, so the binary runs without the Visual C++ redistributable installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Find dumpbin
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found" }
+          "DUMPBIN=$dumpbin" >> $env:GITHUB_ENV
+      - name: Build
+        run: |
+          rustc -vV
+          cargo build --release --locked --target "$TARGET" --bins
+      - name: Check
+        run: |
+          export EXPECT_COMMIT=$(echo "$GITHUB_SHA" | cut -c1-7)
+          sh .github/scripts/check-binaries.sh "$TARGET" "target/$TARGET/release"
+      - name: Package
+        run: sh .github/scripts/package.sh "$TARGET" "target/$TARGET/release" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-x86_64-pc-windows-msvc
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
   # Runs each Linux package, as downloaded, in a clean image with no build tools: the gnu ones in the oldest OS they
   # claim, the musl ones in busybox, which has no C library to lend them.
   verify:
@@ -164,7 +204,7 @@ jobs:
           done
 
   release:
-    needs: [linux, linux-musl, macos, verify]
+    needs: [linux, linux-musl, macos, windows, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -179,13 +219,15 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
       - name: Attest build provenance
         if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
       - name: Publish
         if: github.ref_type == 'tag'
         env:

@@ -10,7 +10,8 @@
 # - It links as its target promises:
 #   - *-linux-gnu: every versioned glibc symbol is at most $GLIBC_MAX (required for these targets);
 #   - *-linux-musl: fully static, with no interpreter and no shared libraries;
-#   - *-apple-darwin: only system libraries, and a minimum macOS of $MACOS_MIN when that is set.
+#   - *-apple-darwin: only system libraries, and a minimum macOS of $MACOS_MIN when that is set;
+#   - *-windows-msvc: the C runtime linked in, so no Visual C++ runtime DLLs are needed. Uses `dumpbin` at $DUMPBIN.
 set -eu
 
 target=$1
@@ -28,8 +29,11 @@ max_version() {
     printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
 }
 
+exe=
+case $target in *-windows-*) exe=.exe ;; esac
+
 for name in $bins; do
-    bin=$dir/$name
+    bin=$dir/$name$exe
     echo "== $name ($target)"
     [ -x "$bin" ] || { fail "$bin is missing"; continue; }
 
@@ -75,6 +79,13 @@ for name in $bins; do
         if [ -n "${MACOS_MIN:-}" ] && [ "$minos" != "$MACOS_MIN" ]; then
             fail "minimum macOS is $minos, want $MACOS_MIN"
         fi
+        ;;
+    *-windows-msvc)
+        [ -n "${DUMPBIN:-}" ] || { fail "DUMPBIN is not set"; continue; }
+        dlls=$("$(cygpath -u "$DUMPBIN")" -nologo -dependents "$bin" | tr -d '\r' | awk 'tolower($1) ~ /\.dll$/ {print $1}')
+        echo "DLLs:" $dlls
+        runtime=$(echo "$dlls" | grep -i -e '^vcruntime' -e '^msvcp' -e '^api-ms-win-crt' -e '^ucrtbase' || true)
+        [ -z "$runtime" ] || fail "needs the C runtime DLLs:" $runtime
         ;;
     *)
         fail "no linkage check for $target"
