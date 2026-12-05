@@ -15,4 +15,4 @@ ring = "0.17"
 blake3 = "1"
 # Archives.
 flate2 = "1"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
