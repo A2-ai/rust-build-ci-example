@@ -17,6 +17,7 @@ workspace, each with the commit in `--version`.
 | `x86_64-unknown-linux-musl` | `ubuntu-latest` | Alpine, through `docker run` | nothing: static |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | Alpine, through `docker run` | nothing: static |
 | `aarch64-apple-darwin` | `macos-latest` | the runner | macOS 11 |
+| `x86_64-pc-windows-msvc` | `windows-latest` | the runner | Windows; no Visual C++ runtime |
 
 Choices behind the table:
 
@@ -30,8 +31,10 @@ Choices behind the table:
   on the runner and only the build runs in Alpine
   ([`build-in-alpine.sh`](.github/scripts/build-in-alpine.sh)), because GitHub's JavaScript actions, such as
   checkout, cannot run inside an Alpine container on arm64 runners.
+- **Windows links the C runtime in** (`+crt-static`), so a binary runs without the Visual C++ redistributable.
 - **One pinned toolchain** (`RUST_TOOLCHAIN` in the workflow) for every target. Move it on purpose.
-- **One archive per binary per target**, `NAME-vVERSION-TARGET.tar.gz` holding just the binary, plus `SHA256SUMS`.
+- **One archive per binary per target**, `NAME-vVERSION-TARGET.tar.gz` (a `.zip` on Windows) holding just the
+  binary, plus `SHA256SUMS`.
   A consumer can fetch one program for one platform and pin its checksum.
 
 ## Checks before publishing
@@ -43,7 +46,8 @@ Choices behind the table:
    - `self-test` runs each native dependency against known answers (SHA-256, AES-GCM, BLAKE3, a TLS client
      configuration, gzip and zip round trips), so a binary that links but computes wrongly fails here;
    - linkage: a gnu binary needs no glibc newer than its floor; a musl binary has no interpreter and no shared
-     libraries; a macOS binary links only system libraries and says macOS 11.
+     libraries; a macOS binary links only system libraries and says macOS 11; a Windows binary needs no C runtime
+     DLL.
 2. Each Linux archive, as downloaded, is unpacked and run in a clean image with no build tools: the gnu ones in the OS
    of their floor, the musl ones in `busybox`, which has no C library to lend them.
 3. Only then, on a tag `vX.Y.Z`, the release is made, with `SHA256SUMS` and signed build provenance. A tag with a `-`
@@ -67,6 +71,6 @@ cargo run --bin ci-example -- self-test
 
 ## Not covered yet
 
-- Windows (`x86_64-pc-windows-msvc`).
+- Windows on arm64, and a clean-machine run of the Windows binary.
 - Intel macOS (`x86_64-apple-darwin`).
 - aws-lc-rs, the TLS provider rustls now recommends over ring, which needs cmake to build.
