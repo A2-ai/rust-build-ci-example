@@ -17,5 +17,5 @@ case $commit in
 esac
 [ "$line" = "$NAME $VERSION ($commit)" ] || { echo "--version printed '$line'"; exit 1; }
 
-# self-test runs every native dependency against answers from outside it.
+# self-test exercises each native dependency, mostly against answers from outside it (see the README).
 "$bin" self-test

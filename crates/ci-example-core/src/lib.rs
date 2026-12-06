@@ -1,9 +1,13 @@
 //! The shared library of both binaries.
 //!
-//! `self_test` runs every native dependency against answers that come from outside it: published test vectors, and
-//! files packed by other tools. Release builds run it on the machine they target, so a binary that links but computes
-//! wrongly fails before it is published. It is a smoke test of the build, not a test of the libraries: it runs on one
-//! CPU, so it reaches only the assembly paths that CPU selects, and it uses no network.
+//! `self_test` exercises each native dependency. Most checks compare against answers from outside the library:
+//! published test vectors (SHA-256, AES-256-GCM, short-input BLAKE3), a tampered message that must be refused, and
+//! gzip and zip files packed by other tools. Some do not: the 1 MiB BLAKE3 check compares the library with itself
+//! (whole against chunked), the TLS check only builds a client configuration (no handshake, no certificate check), and
+//! the gzip and zip round trips decode what the same library encoded. The checks run one at a time, each on its own
+//! thread, so nothing runs concurrently. Release builds run it on the machine they target, so a binary that links but
+//! computes wrongly fails before it is published. It is a smoke test of the build, not a test of the libraries: it
+//! runs on one CPU, so it reaches only the assembly paths that CPU selects, and it uses no network.
 
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;

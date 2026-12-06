@@ -21,11 +21,13 @@ workspace, each with the commit in `--version`.
 - [`.github/release/smoke/`](.github/release/smoke): one smoke script per binary. The shared workflow runs each on
   the build machine for every target, and again in the clean Linux images. Each checks `--version` is
   `NAME VERSION (COMMIT)` and runs `self-test`.
-- `self-test`, a subcommand of both binaries: it checks each native dependency against answers from outside it:
-  published SHA-256, AES-256-GCM and BLAKE3 vectors, a tampered message that must be refused, and gzip and zip files
-  packed by the system's own tools. It runs on one CPU and without network, so it reaches only that CPU's assembly
-  paths, and the TLS check builds a client configuration but makes no connection. A real tool's smoke script would
-  run real commands on fixtures instead.
+- `self-test`, a subcommand of both binaries, exercises each native dependency. Most checks compare against answers
+  from outside the library: published SHA-256, AES-256-GCM and short-input BLAKE3 vectors, a tampered message that
+  must be refused, and gzip and zip files packed by the system's own tools. Some do not: the 1 MiB BLAKE3 check
+  compares the library with itself, the TLS check builds a client configuration but makes no connection, and the
+  gzip and zip round trips decode the library's own output. The checks run one at a time, on one CPU and without
+  network, so they reach only that CPU's assembly paths. A real tool's smoke script would run real commands on
+  fixtures instead.
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml): formatting, clippy, tests and `self-test` on Linux x86_64,
   Linux arm64 and macOS, on every push to `main` and every pull request.
 - [`.github/dependabot.yml`](.github/dependabot.yml): moves the pinned actions, the pin of the shared workflow, and
@@ -35,13 +37,14 @@ workspace, each with the commit in `--version`.
 
 Push a tag `vX.Y.Z` matching the workspace version. The release holds one archive per binary per target,
 `NAME-vVERSION-TARGET.tar.gz` (a `.zip` on Windows), plus `checksums.txt`. A manual run (Actions, Release, "Run
-workflow") does everything except attesting and publishing, and keeps the archives as the run's `dist` artifact.
+workflow") does everything except attesting and publishing, and keeps the archives as the run's `rust-release-dist`
+artifact.
 
 Check a downloaded archive came from this repository, built by the shared release workflow:
 
 ```sh
 shasum -a 256 -c checksums.txt --ignore-missing
-gh attestation verify ci-example-v0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+gh attestation verify ci-example-v0.4.1-x86_64-unknown-linux-gnu.tar.gz \
   --repo A2-ai/rust-build-ci-example \
   --signer-workflow A2-ai/release-workflows/.github/workflows/rust-release.yml
 ```
