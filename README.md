@@ -14,10 +14,13 @@ workspace, each with the commit in `--version`.
 
 ## What is here
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml): the caller. It names the binaries
-  (`ci-example`, `ci-example-server`), the package whose version names the release (`ci-example`), the six targets,
-  the `per-binary` layout, and `version-check: name-version-commit`, and pins the shared workflow to a commit. A
-  manual run can choose the layout (`per-target` packs both binaries into one archive per target) and the targets.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml): releases `ci-example` on tags `vX.Y.Z`. It names
+  the binary, the package whose version names the release, the six targets and `version-check: name-version-commit`,
+  and pins the shared workflow to a commit. A manual run can choose the targets.
+- [`.github/workflows/release-ci-example-server.yml`](.github/workflows/release-ci-example-server.yml): releases
+  `ci-example-server` on its own version, on tags `ci-example-server-vX.Y.Z` (`tag-prefix`), as releases that are not
+  marked latest (`make-latest: false`). This is the pattern for a repository that ships two tools versioned
+  separately; see [Several tools in one repository](https://github.com/A2-ai/release-workflows/blob/main/rust/README.md#several-tools-in-one-repository).
 - [`.github/release/smoke/`](.github/release/smoke): one smoke script per binary. The shared workflow runs each on
   the build machine for every target, and again in the clean Linux images. Each checks `--version` is
   `NAME VERSION (COMMIT)` and runs `self-test`.
@@ -35,8 +38,10 @@ workspace, each with the commit in `--version`.
 
 ## Releasing
 
-Push a tag `vX.Y.Z` matching the workspace version. The release holds one archive per binary per target,
-`NAME-vVERSION-TARGET.tar.gz` (a `.zip` on Windows), plus `checksums.txt`. A manual run (Actions, Release, "Run
+Each binary has its own version: `ci-example` takes the workspace version, `ci-example-server` sets its own in
+`crates/ci-example-server/Cargo.toml`. Push `vX.Y.Z` (the `ci-example` version) to release `ci-example`, or
+`ci-example-server-vX.Y.Z` (the server's version) to release the server. Each release holds one archive per target,
+`NAME-vVERSION-TARGET.tar.gz` (a `.zip` on Windows), plus `checksums.txt`. Releases up to v0.4.1 held both binaries. A manual run (Actions, Release, "Run
 workflow") does everything except attesting and publishing, and keeps the archives as the run's `rust-release-dist`
 artifact.
 

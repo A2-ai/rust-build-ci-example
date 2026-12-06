@@ -1,20 +1,17 @@
 name: Release
 
-# Pushing a tag vX.Y.Z builds, checks and publishes. A manual run (workflow_dispatch) does everything except attesting
-# and publishing, on whatever branch or tag it is started from, and keeps the archives as the run's `rust-release-dist`
-# artifact.
-# The work is done by the shared Rust release workflow; see its documentation for every input:
-# https://github.com/A2-ai/release-workflows/blob/main/rust/README.md
+# Releases ci-example. Pushing a tag vX.Y.Z (the version of the ci-example package) builds, checks and publishes. A
+# manual run (workflow_dispatch) does everything except attesting and publishing, on whatever branch or tag it is
+# started from, and keeps the archives as the run's `rust-release-dist` artifact.
+#
+# ci-example-server is versioned and released on its own, on tags ci-example-server-vX.Y.Z, by
+# release-ci-example-server.yml. The work is done by the shared Rust release workflow; see its documentation for every
+# input: https://github.com/A2-ai/release-workflows/blob/main/rust/README.md
 on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
-      layout:
-        description: Archive layout, to try the other one
-        type: choice
-        options: [per-binary, per-target]
-        default: per-binary
       targets:
         description: Targets to build (blank for the release's six)
         type: string
@@ -29,12 +26,11 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: A2-ai/release-workflows/.github/workflows/rust-release.yml@c7526f6d74fd8f2ac547402bcf2533338f228c8d # v0.1.1
+    uses: A2-ai/release-workflows/.github/workflows/rust-release.yml@385d7d46adf53e67ce742d11296c28eebef2aa29 # v0.2.0
     with:
-      bins: ci-example ci-example-server
+      bins: ci-example
       version-package: ci-example
       targets: >-
         ${{ inputs.targets || 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl
         aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc' }}
-      layout: ${{ inputs.layout || 'per-binary' }}
       version-check: name-version-commit

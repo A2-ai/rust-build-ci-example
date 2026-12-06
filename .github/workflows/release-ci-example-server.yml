@@ -1,0 +1,35 @@
+name: Release ci-example-server
+
+# Releases ci-example-server on its own version. Pushing a tag ci-example-server-vX.Y.Z (the version of the
+# ci-example-server package) builds, checks and publishes it, as a release that is not marked latest, so the
+# repository's latest release stays ci-example's. A manual run does everything except attesting and publishing.
+on:
+  push:
+    tags: ["ci-example-server-v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Targets to build (blank for the release's six)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: A2-ai/release-workflows/.github/workflows/rust-release.yml@385d7d46adf53e67ce742d11296c28eebef2aa29 # v0.2.0
+    with:
+      bins: ci-example-server
+      version-package: ci-example-server
+      cargo-args: -p ci-example-server
+      targets: >-
+        ${{ inputs.targets || 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl
+        aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc' }}
+      version-check: name-version-commit
+      tag-prefix: ci-example-server-v
+      make-latest: false
