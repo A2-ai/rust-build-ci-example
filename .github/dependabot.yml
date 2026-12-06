@@ -1,4 +1,6 @@
-# Actions are pinned to commit hashes in the workflows; this keeps those hashes, and the Cargo lockfile, moving.
+# Actions and the shared release workflow are pinned to commit hashes in the workflows; the github-actions entry keeps
+# those hashes moving (it covers reusable workflows such as A2-ai/release-workflows' rust-release.yml too, reading the
+# version comment after the hash). The cargo entry keeps the lockfile moving.
 version: 2
 updates:
   - package-ecosystem: github-actions
